@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
 		const POLL_HIDDEN_MS = 4000
 		const STYLE_ID = 'dsh-breather/style'
 		/** 样式版本：和 package.json 的 version 一起升，用来替换上一版留下的旧 <style>。 */
-		const STYLE_VERSION = '0.3.2'
+		const STYLE_VERSION = '0.3.3'
 		/** 单个请求的上限；超时不是「失败」，是「结果未知 → 立刻重新同步」。 */
 		const SEND_TIMEOUT_MS = 5000
 		/** 连续两次 404 才认定宿主路由还没就绪，退到慢速探测（只降频，不放弃）。 */

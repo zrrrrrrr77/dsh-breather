@@ -1,6 +1,6 @@
 {
   "name": "dsh-breather",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Pause a running turn between steps. Resume sends no new request and repeats no tokens; only a click or a new message resumes. Timer freezes, pause excluded.",
   "type": "module",
   "main": "index.js",

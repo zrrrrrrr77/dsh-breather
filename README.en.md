@@ -175,3 +175,7 @@ process that can create named pipes, so it has to run outside the DSH sandbox.
 ## License
 
 MIT
+
+## Feedback
+
+Email: `102@qq.com` (add "rr210" before the number).
