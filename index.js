@@ -47,6 +47,22 @@ const MAX_BASELINE_MS = 30 * 24 * 60 * 60 * 1000
 const GHOST_TICKS = 3
 
 /**
+ * 取会话 id。
+ *
+ * 老版本 Agent 上一定有 `session.header.id`；0.3 的接口只保证 `id`（两者是同一个
+ * SessionId）。两条都读，换版本时最坏也只是走到同一条 id 上，不会因为少了 `session`
+ * 就让插件静默空转。
+ * @param {object | undefined} agent - Agent
+ * @returns {string | undefined} 会话 id
+ */
+function sessionIdOf(agent) {
+  const fromSession = agent?.session?.header?.id
+  if (typeof fromSession === 'string') return fromSession
+  const id = agent?.id
+  return typeof id === 'string' ? id : undefined
+}
+
+/**
  * 暂停控制器：纯状态机 + 闸门，不直接依赖 Cordis，便于单测。
  * @param {object} deps - 依赖
  * @param {() => object[]} deps.listAgents - 列出存活 Agent
@@ -229,7 +245,7 @@ export function createPauseController(deps) {
    * @returns {Promise<any>}
    */
   async function preStep(payload, next) {
-    const sessionId = payload?.agent?.session?.header?.id
+    const sessionId = sessionIdOf(payload?.agent)
     const state = typeof sessionId === 'string' ? sessions.get(sessionId) : undefined
     if (state === undefined || !state.requested) return next()
 
@@ -266,7 +282,7 @@ export function createPauseController(deps) {
   /** 回合结束 / 用户又发了消息时自动恢复，避免暂停状态残留到下一轮。 */
   function onStatus(agent, status) {
     if (status === 'running') return
-    const sessionId = agent?.session?.header?.id
+    const sessionId = sessionIdOf(agent)
     if (typeof sessionId !== 'string') return
     const state = sessions.get(sessionId)
     if (state === undefined) return
@@ -293,7 +309,7 @@ export function createPauseController(deps) {
    * @param {object | undefined} message - 插入的 inbox 消息
    */
   function onInboxInserted(agent, message) {
-    const sessionId = agent?.session?.header?.id
+    const sessionId = sessionIdOf(agent)
     if (typeof sessionId !== 'string') return
     const source = message?.source
     if (source?.kind !== 'user') return
@@ -334,7 +350,7 @@ export function createPauseController(deps) {
     }
     for (const agent of agents) {
       if (agent?.status !== 'running') continue
-      const sessionId = agent?.session?.header?.id
+      const sessionId = sessionIdOf(agent)
       if (typeof sessionId === 'string') running.push(sessionId)
     }
     const paused = []

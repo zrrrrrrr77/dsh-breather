@@ -120,8 +120,13 @@ dsh plugin --profile desktop add dsh-breather
 
 包声明了 `dsh.bundle`，安装时会把 `cordis.patch.yml` 这一层追加进 profile，宿主半作为一个
 普通插件行被注册；浏览器半由 Web 端按 `dsh.client.platform` 自动加载。`engines.dsh` 写的是
-`>=0.2.1-rc.2 <0.3.0-0`——**下界必须带 `-0`**，否则 semver 不匹配 `0.2.1-rc.x` 这类预发布版本，
-rc 版 DSH 会直接拒绝安装。卸载：
+`>=0.2.0-rc.1 <0.4.0-0`，**一条范围从 0.2.0 覆盖到 0.3.x**（含 `0.3.0-rc.1`）：DSH 判断兼容性
+用的是 `semver.satisfies(runtime, range, { includePrerelease: true })`（`@deepseek-ai/dsh-app-boot`
+的 `unmetRequirements`），预发布版因此能匹配，`0.2.0-rc.1`、`0.2.2-rc.1`、`0.3.0-rc.x` 都在范围
+内；下界必须带 `-0`。下界停在 `0.2.0-rc.1` 是有原因的：`agent/pre-step` 更早就有了，但
+`conversation.input.right` 这个插槽到 0.2.0 才出现，再往下装上去也没有按钮。只有 DSH 跨到 0.4
+时才需要再改一次上界，改完跑 `node tools/check-engines.mjs`（它用本机 DSH 自带的 semver 按
+同样口径判定）。卸载：
 
 ```powershell
 dsh plugin --profile desktop remove dsh-breather

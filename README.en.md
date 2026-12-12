@@ -98,8 +98,15 @@ The package declares `dsh.bundle`, so installing it appends its patch layer to t
 the host half starts with the next DSH launch. The browser half is loaded by the Web UI
 (`dsh.client.platform: web`); reload the page afterwards.
 
-`engines.dsh` is `>=0.2.1-rc.2 <0.3.0-0`. The lower bound must carry `-0`, otherwise semver
-does not match prerelease builds such as `0.2.1-rc.x` and DSH refuses to install the bundle.
+`engines.dsh` is `>=0.2.0-rc.1 <0.4.0-0` — a single span from 0.2.0 through 0.3.x, including
+`0.3.0-rc.1`. DSH checks compatibility with
+`semver.satisfies(runtime, range, { includePrerelease: true })` (`unmetRequirements` in
+`@deepseek-ai/dsh-app-boot`), so prerelease builds such as `0.2.0-rc.1`, `0.2.2-rc.1` and
+`0.3.0-rc.x` match; the lower bound must carry `-0`. The floor sits at `0.2.0-rc.1` for a reason:
+`agent/pre-step` exists in much older builds, but the `conversation.input.right` slot appears
+only in 0.2.0, so an older install would have nothing to render the button into. Only a jump to
+0.4 requires bumping the upper bound, and `node tools/check-engines.mjs` re-checks it with the
+runtime's own semver.
 
 Restart DSH completely after installing or upgrading — the host half is loaded once at startup.
 Client-only changes take effect on a page reload.
