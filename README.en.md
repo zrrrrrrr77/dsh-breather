@@ -98,14 +98,14 @@ The package declares `dsh.bundle`, so installing it appends its patch layer to t
 the host half starts with the next DSH launch. The browser half is loaded by the Web UI
 (`dsh.client.platform: web`); reload the page afterwards.
 
-`engines.dsh` is `>=0.2.0-rc.1 <0.4.0-0` — a single span from 0.2.0 through 0.3.x, including
-`0.3.0-rc.1`. DSH checks compatibility with
+`engines.dsh` is `>=0.2.0-rc.1 <0.5.0-0` — a single span from 0.2.0 through 0.4.x, including
+`0.3.0-rc.1` and `0.4.0-rc.1`. DSH checks compatibility with
 `semver.satisfies(runtime, range, { includePrerelease: true })` (`unmetRequirements` in
-`@deepseek-ai/dsh-app-boot`), so prerelease builds such as `0.2.0-rc.1`, `0.2.2-rc.1` and
-`0.3.0-rc.x` match; the lower bound must carry `-0`. The floor sits at `0.2.0-rc.1` for a reason:
+`@deepseek-ai/dsh-app-boot`), so prerelease builds such as `0.2.0-rc.1`, `0.2.2-rc.1`,
+`0.3.0-rc.x` and `0.4.0-rc.x` match; the lower bound must carry `-0`. The floor sits at `0.2.0-rc.1` for a reason:
 `agent/pre-step` exists in much older builds, but the `conversation.input.right` slot appears
 only in 0.2.0, so an older install would have nothing to render the button into. Only a jump to
-0.4 requires bumping the upper bound, and `node tools/check-engines.mjs` re-checks it with the
+0.5 requires bumping the upper bound, and `node tools/check-engines.mjs` re-checks it with the
 runtime's own semver.
 
 Restart DSH completely after installing or upgrading — the host half is loaded once at startup.
@@ -157,6 +157,9 @@ Browser half (`client.js`):
   `conversation.input.right` (the button), `sidebar.session.row.leading` (the row glyph, only
   rendered for running rows once the core renders that slot) and `sidebar.session.row.hover`
   (one extra line in the hover card).
+- Paused sidebar rows are marked via `[data-row-key="session:<id>"]`; the core running
+  indicator is hidden through `[data-state="ongoing"]` (an `<svg>` before DSH 0.4, a `<span>`
+  from 0.4), and the pause glyph is then drawn with a CSS mask.
 - Polls the route (900 ms visible, 4 s hidden, 20 s while it returns 404) and shares one
   snapshot between all composers.
 - Clicks send the **target** state, never a toggle, and every request carries a 5 s timeout. A

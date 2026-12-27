@@ -423,8 +423,9 @@ assert.equal(rowS1.getAttribute('data-dsh-paused-session'), null, '还在跑的�
 
 // 侧栏样式规则
 const styleText = headChildren[0].textContent
-assert.match(styleText, /\[data-dsh-paused-session\] svg\[data-state="ongoing"\]\{display:none\}/)
-assert.match(styleText, /\[data-dsh-paused-session\]:has\(svg\[data-state="ongoing"\]\) > span:first-child::before/)
+assert.match(styleText, /\[data-dsh-paused-session\] \[data-state="ongoing"\]\{display:none\}/)
+assert.match(styleText, /\[data-dsh-paused-session\]:has\(\[data-state="ongoing"\]\) > span:first-child::before/)
+assert.doesNotMatch(styleText, /svg\[data-state="ongoing"\]/, '0.4 的运行指示器是 span，规则不能再限定 svg')
 
 // ---- 场景 8：刷新 / 切走再回来，按宿主记的基准接着算 ---------------------------
 stopTimerOverride()

@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
 		const POLL_HIDDEN_MS = 4000
 		const STYLE_ID = 'dsh-breather/style'
 		/** 样式版本：和 package.json 的 version 一起升，用来替换上一版留下的旧 <style>。 */
-		const STYLE_VERSION = '0.3.4'
+		const STYLE_VERSION = '0.3.5'
 		/** 单个请求的上限；超时不是「失败」，是「结果未知 → 立刻重新同步」。 */
 		const SEND_TIMEOUT_MS = 5000
 		/** 连续两次 404 才认定宿主路由还没就绪，退到慢速探测（只降频，不放弃）。 */
@@ -228,7 +228,7 @@ window.__ModuleLoader__.load({
 		//#region 侧栏会话行：暂停的会话把转圈换成暂停图标
 		//
 		// 侧栏每一行是 `[data-row-key="session:<id>"]`，运行中的行在 leading 里渲染
-		// StateDot：`svg[data-state="ongoing"]` 里两个 circle 转圈。核心里这个位置是二选一
+		// StateDot：运行指示器带 `data-state="ongoing"`（0.4 起是 span，更早是 svg）。核心里这个位置是二选一
 		// （有状态时画点，没状态时才渲染 `sidebar.session.row.leading` 插槽），所以运行中
 		// 的行拿不到插槽。两条路：
 		//  - 默认（不改核心）：给暂停的行打属性，CSS 藏掉那个 svg，用 mask 画暂停符号；
@@ -558,16 +558,16 @@ window.__ModuleLoader__.load({
 				'.dshp-hover{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,inherit)}',
 				// 暂停时把这一个计时器的扫光动画也停掉（只标它自己，别影响子代理的）。
 				'[' + TIMER_PAUSED_ATTR + '] *{animation-play-state:paused!important}',
-				// 侧栏：暂停的会话行藏掉转圈。
-				'[' + ROW_MARK + '] svg[data-state="ongoing"]{display:none}',
+				// 侧栏：暂停的会话行藏掉状态点。0.4 起是 span[data-state="ongoing"]，更早是 svg，统一按属性匹配。
+				'[' + ROW_MARK + '] [data-state="ongoing"]{display:none}',
 				// 补丁模式：藏状态点改成「按我们的图标自己算」——不依赖行标记，也不会和图标不同步。
 				// 两条规则，兼容插槽返回 Fragment（图标是兄弟）或被包一层（用行做锚点）两种结构。
-				'[data-row-key]:has([' + ROW_ICON + ']) svg[data-state="ongoing"]{display:none}',
-				'*:has(> [' + ROW_ICON + ']) > *:not([' + ROW_ICON + ']) svg[data-state="ongoing"]{display:none}',
+				'[data-row-key]:has([' + ROW_ICON + ']) [data-state="ongoing"]{display:none}',
+				'*:has(> [' + ROW_ICON + ']) > *:not([' + ROW_ICON + ']) [data-state="ongoing"]{display:none}',
 				// 没打核心补丁时用 mask 在行首补一个暂停符号；打了补丁（html[data-dshp-rowslot]）
 				// 就交给插槽渲染，别画两遍。
 				// 用 :has 兜住——只有这一行确实在转圈时才替换，等待审批等状态不要被盖掉。
-				'html:not([' + ROW_SLOT_FLAG + ']) [' + ROW_MARK + ']:has(svg[data-state="ongoing"]) > span:first-child::before{',
+				'html:not([' + ROW_SLOT_FLAG + ']) [' + ROW_MARK + ']:has([data-state="ongoing"]) > span:first-child::before{',
 				'content:"";display:inline-block;width:14px;height:14px;',
 				'vertical-align:middle;background-color:var(--dsw-static-neutral-bluish-400,#4d6bfe);',
 				'-webkit-mask:' + PAUSE_MASK + ' center/10px 10px no-repeat;',

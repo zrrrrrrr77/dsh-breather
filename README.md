@@ -120,11 +120,11 @@ dsh plugin --profile desktop add dsh-breather
 
 包声明了 `dsh.bundle`，安装时会把 `cordis.patch.yml` 这一层追加进 profile，宿主半作为一个
 普通插件行被注册；浏览器半由 Web 端按 `dsh.client.platform` 自动加载。`engines.dsh` 写的是
-`>=0.2.0-rc.1 <0.4.0-0`，**一条范围从 0.2.0 覆盖到 0.3.x**（含 `0.3.0-rc.1`）：DSH 判断兼容性
+`>=0.2.0-rc.1 <0.5.0-0`，**一条范围从 0.2.0 覆盖到 0.4.x**（含 `0.3.0-rc.1`、`0.4.0-rc.1`）：DSH 判断兼容性
 用的是 `semver.satisfies(runtime, range, { includePrerelease: true })`（`@deepseek-ai/dsh-app-boot`
-的 `unmetRequirements`），预发布版因此能匹配，`0.2.0-rc.1`、`0.2.2-rc.1`、`0.3.0-rc.x` 都在范围
+的 `unmetRequirements`），预发布版因此能匹配，`0.2.0-rc.1`、`0.2.2-rc.1`、`0.3.0-rc.x`、`0.4.0-rc.x` 都在范围
 内；下界必须带 `-0`。下界停在 `0.2.0-rc.1` 是有原因的：`agent/pre-step` 更早就有了，但
-`conversation.input.right` 这个插槽到 0.2.0 才出现，再往下装上去也没有按钮。只有 DSH 跨到 0.4
+`conversation.input.right` 这个插槽到 0.2.0 才出现，再往下装上去也没有按钮。只有 DSH 跨到 0.5
 时才需要再改一次上界，改完跑 `node tools/check-engines.mjs`（它用本机 DSH 自带的 semver 按
 同样口径判定）。卸载：
 
@@ -228,10 +228,11 @@ dsh --profile breathe-test                                  # 起来点一遍，
   `paused` 里（含还没挂住的「暂停中…」），本地基准必须留着，否则二次暂停会退回旧数字。
   暂停时给这一个计时器元素加 `data-dsh-timer-paused`，CSS 只停它的扫光动画
   （`animation-play-state:paused`）——用全局标记会把子代理内嵌会话的扫光也一起停掉。
-- 侧栏会话行：行元素带 `[data-row-key="session:<id>"]`，运行中显示
-  `svg[data-state="ongoing"]` 转圈。给「已挂住」的会话行加 `data-dsh-paused-session`
-  属性（每次轮询对齐一遍，行被重建也会补上），CSS 隐藏那个 svg，再用 mask 在行首画
-  一个暂停符号——不碰 hashed class，也不覆盖核心包。
+- 侧栏会话行：行元素带 `[data-row-key="session:<id>"]`，运行中显示带
+  `data-state="ongoing"` 的转圈（0.3 及更早是 `svg[data-state="ongoing"]`，0.4 起是
+  `span[data-state="ongoing"]`）。给「已挂住」的会话行加 `data-dsh-paused-session`
+  属性（每次轮询对齐一遍，行被重建也会补上），CSS 隐藏那个状态点，再用 mask 在行首画
+  一个暂停符号——不碰 hashed class，也不覆盖核心包；两代标签共用属性选择器。
 - 行钩子有两套选择器（`[data-row-key^="session:"]` 和 `[role="treeitem"][data-row-key]`），
   同一行用 `Set` 去重；核心把 `data-row-key` 改名（树还在、键没了）时登记 `rows` 失效。
 - 另外注册了两个上游插槽：`sidebar.session.row.leading`（行首图标；**原版核心只在该行
@@ -243,6 +244,14 @@ dsh --profile breathe-test                                  # 起来点一遍，
   `degraded` 带进快照，按钮 title 会显示「部分接管失效」。
 - 会话行组件只订阅「本行状态」这个整数（`useRowPauseKind`），不是整份快照——否则几百个
   会话行会因为别处一次暂停全部重渲染。
+
+## 0.4.0 改了什么
+
+- 适配 DSH 0.4.0-rc.1：侧栏运行指示器由 `<svg data-state="ongoing">` 改成
+  `<span data-state="ongoing">`，暂停图标的 CSS 改为按 `data-state` 属性匹配，新旧版本共用。
+- `engines.dsh` 扩到 `>=0.2.0-rc.1 <0.5.0-0`；`agent/pre-step` / `agent/status` /
+  `agent/inbox/inserted` 事件、`agents` / `connection` 服务和三个前端插槽在 0.4 的运行时里
+  都还在，宿主半无需改动。
 
 ## 0.3.0 改了什么
 
