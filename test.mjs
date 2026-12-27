@@ -1,347 +1,264 @@
-/**
- * dsh-breather 宿主半的自测：不启动 DSH，用假的 Agent 注册表把状态机和闸门跑一遍。
- * 运行：node test.mjs
- */
-import assert from 'node:assert/strict'
-import { createPauseController, name, inject } from './index.js'
+import assert from "node:assert/strict";
+import { apply, name, inject } from "./index.js";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const SESSION = 'session-1'
+const routes = new Map();
+const ledgerDir = await mkdtemp(join(tmpdir(), "dsh-shot-ledger-"));
+const fakeSession = { id: "test-session" };
 
-function makeAgent(status = 'running') {
-  return {
-    status,
-    session: { header: { id: SESSION } },
-  }
-}
+const ctx = {
+	logger: () => ({ info: () => {}, warn: () => {} }),
+	get(service) {
+		if (service === "sessions") return { get: (id) => (id === "test-session" ? fakeSession : undefined) };
+		if (service === "workingDirectory") return { get: (session) => (session === fakeSession ? ledgerDir : undefined) };
+		return undefined;
+	},
+	webServer: {
+		register(route) {
+			routes.set(route.path, route);
+		},
+	},
+};
 
-function makeController(agent, options = {}) {
-  return createPauseController({
-    listAgents: () => (agent === undefined ? [] : [agent]),
-    getAgent: () => agent,
-    warn: () => {},
-    ...options,
-  })
-}
+assert.equal(name, "dsh-print-screen");
+assert.deepEqual(inject, ["webServer"]);
+apply(ctx);
 
-const pending = (promise) => {
-  let settled = false
-  promise.then(() => { settled = true }, () => { settled = true })
-  return new Promise((resolve) => setTimeout(() => resolve(!settled), 30))
-}
+const health = routes.get("/api/dsh-print-screen/health");
+const capture = routes.get("/api/dsh-print-screen/capture");
+const record = routes.get("/api/dsh-print-screen/record");
+const events = routes.get("/api/dsh-print-screen/events");
+assert.ok(health && capture && record, "routes registered");
 
-// 1) 元数据
-assert.equal(name, 'dsh-breather')
-assert.deepEqual(inject, ['agents', 'connection'])
-
-// 2) 空闲会话不能暂停
+// 回归测试：所有 .ps1 必须是 UTF-8 带 BOM。
+// PowerShell 5.1 对没有 BOM 的脚本按系统 ANSI 代码页解码，冻结画面上的中文提示会变成乱码。
 {
-  const controller = makeController(makeAgent('idle'))
-  const result = controller.requestPause(SESSION)
-  assert.equal(result.ok, false)
-  assert.equal(result.code, 'session/idle')
-  assert.deepEqual(controller.snapshot().paused, [])
+	const { readFileSync } = await import("node:fs");
+	for (const file of ["helper.ps1", "test-hide.ps1", "test-helper.ps1", "test-drag.ps1"]) {
+		const bytes = readFileSync(new URL(`./${file}`, import.meta.url));
+		assert.ok(
+			bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,
+			`${file} 缺少 UTF-8 BOM：PowerShell 5.1 会把中文按 GBK 解码`,
+		);
+	}
+	console.log("ok — every .ps1 is UTF-8 with BOM");
 }
 
-// 3) 未知会话不能暂停
+// 全局热键的推送通道：SSE 长连接 + 跨站/方法拒绝
 {
-  const controller = makeController(undefined)
-  const result = controller.requestPause(SESSION)
-  assert.equal(result.ok, false)
-  assert.equal(result.code, 'session/unknown')
+	assert.ok(events, "/events 路由要注册（全局热键靠它推送）");
+	const stream = callHandler(events, { method: "GET" });
+	stream.run();
+	assert.equal(stream.state.status, 200, "GET /events 应该是 200");
+	assert.match(String(stream.state.headers["Content-Type"]), /^text\/event-stream/, "应该是 SSE");
+	assert.match(Buffer.concat(stream.state.chunks).toString("utf8"), /retry:/, "应先发一条 retry");
+
+	const cross = callHandler(events, { method: "GET", headers: { origin: "http://evil.example" } });
+	cross.run();
+	assert.equal(cross.state.status, 403, "跨站 GET 要被拒");
+
+	const wrongMethod = callHandler(events, { method: "POST" });
+	wrongMethod.run();
+	assert.equal(wrongMethod.state.status, 405, "/events 只收 GET");
+	console.log("ok — hotkey SSE route (stream + cross-origin + method)");
 }
 
-// 4) 暂停 → pre-step 挂住 → 快照显示 engaged → 继续后放行
+/** 造一个假的 req/res，跑一次 handler。传路由对象或函数都行。 */
+function callHandler(route, { body, method = "POST", headers = {} } = {}) {
+	const handler = typeof route === "function" ? route : route.handler;
+	const chunks = [];
+	const state = { status: 0, headers: {}, chunks };
+	const req = Object.assign(
+		(async function* () {
+			if (body !== undefined) yield Buffer.from(JSON.stringify(body));
+		})(),
+		{
+			method,
+			headers: { "content-type": "application/json", host: "127.0.0.1:7395", ...headers },
+			on() {
+				return this;
+			},
+		},
+	);
+	const res = {
+		writableEnded: false,
+		destroyed: false,
+		writeHead(code, h) {
+			state.status = code;
+			state.headers = h ?? {};
+		},
+		write(chunk) {
+			if (chunk) chunks.push(Buffer.from(chunk));
+			return true;
+		},
+		on() {
+			return this;
+		},
+		end(chunk) {
+			this.writableEnded = true;
+			if (chunk) chunks.push(chunk);
+		},
+	};
+	return { req, res, state, run: () => handler(req, res) };
+}
+
+/** 沙箱里 spawn powershell 会被拒（EPERM），这时跳过依赖真实截图的断言。 */
+function captureBlocked(state) {
+	if (state.status !== 500) return false;
+	const text = Buffer.concat(state.chunks).toString("utf8");
+	return text.includes("EPERM") || text.includes("spawn");
+}
+
+async function readLedger() {
+	try {
+		return JSON.parse(await readFile(join(ledgerDir, "screenshots.json"), "utf8"));
+	} catch {
+		return [];
+	}
+}
+
+// health
 {
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  assert.equal(controller.requestPause(SESSION).ok, true)
-
-  const before = controller.snapshot()
-  assert.deepEqual(before.running, [SESSION])
-  assert.equal(before.paused.length, 1)
-  assert.equal(before.paused[0].engaged, false)
-
-  let released = false
-  const signal = new AbortController().signal
-  const decision = controller.preStep(
-    { agent, signal, turn: 3, step: 2 },
-    () => { released = true; return { kind: 'enter', messages: [] } },
-  )
-
-  assert.equal(await pending(decision), true, '闸门应当挂住')
-  assert.equal(released, false, '挂住期间不能放行')
-
-  const engaged = controller.snapshot().paused[0]
-  assert.equal(engaged.engaged, true)
-  assert.equal(engaged.turn, 3)
-  assert.equal(engaged.step, 2)
-
-  controller.requestResume(SESSION)
-  assert.deepEqual(await decision, { kind: 'enter', messages: [] })
-  assert.equal(released, true)
-  assert.deepEqual(controller.snapshot().paused, [])
+	const { state, run } = callHandler(health, { method: "GET", body: undefined });
+	run();
+	assert.equal(state.status, 200);
+	assert.equal(JSON.parse(Buffer.concat(state.chunks).toString()).ok, true);
 }
 
-// 5) 挂住时回合被取消：拒绝这一步，状态清干净
+// capture：selfTest 跳过全屏拉框窗口，只截一块固定区域
+let captureWorks = false;
 {
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-
-  const ac = new AbortController()
-  const decision = controller.preStep({ agent, signal: ac.signal, turn: 1, step: 1 }, () => ({ kind: 'enter' }))
-  assert.equal(await pending(decision), true)
-
-  ac.abort(new Error('stopped'))
-  assert.deepEqual(await decision, { kind: 'reject' })
-  assert.deepEqual(controller.snapshot().paused, [])
+	const { state, run } = callHandler(capture, { body: { hide: false, delayMs: 0, selfTest: true } });
+	await run();
+	if (captureBlocked(state)) {
+		console.log("skip — capture needs to spawn powershell.exe, which this sandbox blocks");
+	} else {
+		assert.equal(state.status, 200, `capture status ${state.status}`);
+		assert.equal(state.headers["Content-Type"], "image/png");
+		const buffer = Buffer.concat(state.chunks);
+		assert.equal(Number(state.headers["Content-Length"]), buffer.length);
+		assert.equal(buffer.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+		assert.equal(buffer.readUInt32BE(16), 320, "unexpected width");
+		assert.equal(buffer.readUInt32BE(20), 200, "unexpected height");
+		assert.match(state.headers["X-Screenshot-Sha256"], /^[0-9a-f]{64}$/u, "sha256 header missing");
+		captureWorks = true;
+		console.log(`ok — self-test crop 320x200, ${buffer.length} bytes`);
+	}
 }
 
-// 6) 已经 abort 的信号直接拒绝
+// capture 不再自己写账本：截完就该是空的
 {
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  const ac = new AbortController()
-  ac.abort()
-  assert.deepEqual(await controller.preStep({ agent, signal: ac.signal }, () => ({ kind: 'enter' })), { kind: 'reject' })
+	assert.deepEqual(await readLedger(), [], "capture must not write the ledger any more");
+	console.log("ok — capture no longer writes the ledger");
 }
 
-// 7) 没暂停时直接放行（不等待）
+// 另存到会话目录：带 saveDir + fileName 时，除了返回图片还要落盘一份
+if (captureWorks) {
+	const dir = await mkdtemp(join(tmpdir(), "dsh-shot-save-"));
+	const fileName = "screenshot-2026-10-26_22-45-00.png";
+	const shot = async (extra) =>
+		callHandler(capture, { body: { hide: false, delayMs: 0, selfTest: true, saveDir: dir, fileName, ...extra } });
+
+	const first = await shot({});
+	await first.run();
+	assert.equal(first.state.status, 200);
+	const savedPath = decodeURIComponent(first.state.headers["X-Screenshot-Saved"]);
+	assert.equal(savedPath, join(dir, fileName));
+	const savedBytes = await readFile(savedPath);
+	assert.equal(savedBytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+
+	// 同一秒再来一张：不覆盖，自动加 -1
+	const second = await shot({});
+	await second.run();
+	assert.equal(decodeURIComponent(second.state.headers["X-Screenshot-Saved"]), join(dir, fileName.replace(/\.png$/u, "-1.png")));
+
+	// 目录不存在：静默跳过，不影响返回图片
+	const missing = await shot({ saveDir: join(dir, "nope") });
+	await missing.run();
+	assert.equal(missing.state.status, 200);
+	assert.equal(missing.state.headers["X-Screenshot-Saved"], undefined);
+
+	// 怪名字：以点开头 / 带 .. 都拒绝，不落盘也不报错
+	for (const bad of ["..png", ".hidden.png", "..\\evil.png"]) {
+		const rejected = await shot({ fileName: bad });
+		await rejected.run();
+		assert.equal(rejected.state.status, 200);
+		assert.equal(rejected.state.headers["X-Screenshot-Saved"], undefined, `should reject ${bad}`);
+	}
+
+	await rm(dir, { recursive: true, force: true });
+	console.log("ok — screenshot also saved into the session folder");
+} else {
+	console.log("skip — session-folder copy tests need a working capture");
+}
+
+// 跨站请求要被拒
 {
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  const decision = await controller.preStep({ agent, signal: new AbortController().signal }, () => ({ kind: 'enter' }))
-  assert.deepEqual(decision, { kind: 'enter' })
+	const { state, run } = callHandler(capture, { body: {}, headers: { origin: "https://evil.example" } });
+	await run();
+	assert.equal(state.status, 403);
+	console.log("ok — cross-origin rejected");
 }
 
-// 8) 回合结束（status 变 idle）清掉暂停，避免残留到下一轮
+// record：没进消息就不记账
 {
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  controller.onStatus(agent, 'idle')
-  assert.deepEqual(controller.snapshot().paused, [])
+	const { state, run } = callHandler(record, {
+		body: { sessionId: "test-session", sha256: "a".repeat(64), inserted: false },
+	});
+	await run();
+	assert.equal(state.status, 200);
+	assert.equal(JSON.parse(Buffer.concat(state.chunks).toString()).recorded, false);
+	assert.deepEqual(await readLedger(), []);
+	console.log("ok — record skips captures that never reached a message");
 }
 
-// 9) 暂停期间用户又发了消息：自动恢复
+// record：进了消息才记账，且 object 只有文件真存在时才是路径
 {
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  controller.onInboxInserted(agent, { source: { kind: 'user', rpcId: 'r1' } })
-  assert.deepEqual(controller.snapshot().paused, [])
+	const sha = "b".repeat(64);
+	const { state, run } = callHandler(record, {
+		body: { sessionId: "test-session", sha256: sha, fileName: "screenshot-2026-11-01_07-30-00.png", bytes: 1234, width: 800, height: 600, inserted: true },
+	});
+	await run();
+	assert.equal(state.status, 200);
+	const ledger = await readLedger();
+	assert.equal(ledger.length, 1);
+	assert.equal(ledger[0].sha256, sha);
+	assert.equal(ledger[0].object, null, "object must be null when the attachment file is absent");
+	assert.equal(ledger[0].objectPresent, false);
+	assert.equal(ledger[0].width, 800);
+	console.log("ok — record writes one truthful entry");
 }
 
-// 9b) 后台唤醒（子代理结算 / 定时提醒）不该解除暂停
+// record：并发十次不漏条目（读-改-写串行化）
 {
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  controller.onInboxInserted(agent, { source: { kind: 'subagent' } })
-  controller.onInboxInserted(agent, { source: { kind: 'schedule' } })
-  controller.onInboxInserted(agent, {})
-  assert.equal(controller.snapshot().paused.length, 1, '非用户消息不能解除暂停')
+	const before = (await readLedger()).length;
+	const calls = [];
+	for (let i = 0; i < 10; i += 1) {
+		const { state, run } = callHandler(record, {
+			body: { sessionId: "test-session", sha256: String(i).padStart(64, "c"), inserted: true },
+		});
+		calls.push(run().then(() => assert.equal(state.status, 200)));
+	}
+	await Promise.all(calls);
+	const after = await readLedger();
+	assert.equal(after.length, before + 10, `expected ${before + 10} entries, got ${after.length}`);
+	console.log("ok — 10 concurrent records all landed");
 }
 
-// 10) 默认没有超时：挂住之后就是一直挂着，等多久都不会自己放行
+// record：坏请求被拒
 {
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  const decision = controller.preStep({ agent, signal: new AbortController().signal }, () => ({ kind: 'enter' }))
-  assert.equal(await pending(decision), true)
-  await new Promise((resolve) => setTimeout(resolve, 300))
-  assert.equal(await pending(decision), true, '没有超时就该一直挂着')
-  assert.equal(controller.snapshot().paused[0].engaged, true)
-  controller.requestResume(SESSION)
-  assert.deepEqual(await decision, { kind: 'enter' })
+	for (const body of [{}, { sha256: "not-a-hash", inserted: true }, { sessionId: "test-session", sha256: "d".repeat(64) }]) {
+		const { state, run } = callHandler(record, { body });
+		await run();
+		assert.ok(state.status === 400 || state.status === 200, "bad record must not 500");
+	}
+	console.log("ok — malformed record requests rejected cleanly");
 }
 
-// 10b) 显式配置超时才启用兜底（默认关闭）
-{
-  const agent = makeAgent()
-  const controller = makeController(agent, { engagedTimeoutMs: 40 })
-  controller.requestPause(SESSION)
-  const decision = controller.preStep({ agent, signal: new AbortController().signal }, () => ({ kind: 'enter' }))
-  assert.equal(await pending(decision), true)
-  // 兜底定时器是 unref 的（不该拖住宿主退出），所以这里用一条普通定时器把事件循环撑住。
-  const settled = await Promise.race([decision, new Promise((resolve) => setTimeout(() => resolve('timeout'), 400))])
-  assert.deepEqual(settled, { kind: 'enter' })
-  assert.deepEqual(controller.snapshot().paused, [])
-}
+await rm(ledgerDir, { recursive: true, force: true });
+console.log("all tests passed");
 
-// 11) 卸载时释放全部等待者
-{
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  const decision = controller.preStep({ agent, signal: new AbortController().signal }, () => ({ kind: 'enter' }))
-  assert.equal(await pending(decision), true)
-  controller.disposeAll()
-  assert.deepEqual(await decision, { kind: 'enter' })
-}
-
-// 12) 暂停 → 继续 → 再暂停：基准要被新的上报覆盖
-{
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  controller.recordBaseline(SESSION, 83000)
-  controller.requestResume(SESSION)
-  assert.equal(controller.snapshot().clocks.length, 1, '继续后要留着基准')
-  assert.equal(controller.snapshot().clocks[0].baseMs, 83000)
-
-  controller.requestPause(SESSION)
-  const second = controller.snapshot()
-  assert.deepEqual(second.clocks, [], '重新暂停后不该再出现在 clocks 里')
-  assert.equal(second.paused[0].baseMs, 83000, '新一次暂停沿用上一个基准，等浏览器上报新的')
-  controller.recordBaseline(SESSION, 95000)
-  assert.equal(controller.snapshot().paused[0].baseMs, 95000, '新上报应当覆盖旧基准')
-}
-
-// 13) 挂住时回合被取消：基准也一起清掉
-{
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  controller.recordBaseline(SESSION, 83000)
-  const ac = new AbortController()
-  const decision = controller.preStep({ agent, signal: ac.signal }, () => ({ kind: 'enter' }))
-  assert.equal(await pending(decision), true)
-  ac.abort(new Error('stopped'))
-  assert.deepEqual(await decision, { kind: 'reject' })
-  const after = controller.snapshot()
-  assert.deepEqual(after.paused, [])
-  assert.deepEqual(after.clocks, [], '取消之后不该留下基准')
-}
-
-// 14) 只影响被暂停的会话：另一个会话的 pre-step 直接放行
-{
-  const main = makeAgent()
-  const other = { status: 'running', session: { header: { id: 'session-2' } } }
-  const controller = createPauseController({
-    listAgents: () => [main, other],
-    getAgent: (id) => (id === 'session-2' ? other : main),
-    warn: () => {},
-  })
-  controller.requestPause(SESSION)
-  const decision = await controller.preStep({ agent: other, signal: new AbortController().signal }, () => ({ kind: 'enter' }))
-  assert.deepEqual(decision, { kind: 'enter' }, '其他会话不该被挂住')
-}
-
-// 15) 用户发言自动恢复时保留基准（继续之后计时还要扣）
-{
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  controller.recordBaseline(SESSION, 83000)
-  controller.onInboxInserted(agent, { source: { kind: 'user' } })
-  const after = controller.snapshot()
-  assert.deepEqual(after.paused, [])
-  assert.equal(after.clocks.length, 1, '用户发言等同继续，基准要留着')
-  assert.equal(after.clocks[0].baseMs, 83000)
-}
-
-// 16) 再次暂停时宿主先把基准走到此刻：浏览器哪怕丢了本地状态也拿不到旧数字
-{
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  controller.recordBaseline(SESSION, 10000)
-  controller.requestResume(SESSION)
-  await new Promise((resolve) => setTimeout(resolve, 60))
-  controller.requestPause(SESSION)
-  const base = controller.snapshot().paused[0].baseMs
-  assert.ok(base >= 10000, `基准不该倒退（实际 ${base}）`)
-  assert.ok(base < 15000, `只过了 60ms，不该涨很多（实际 ${base}）`)
-}
-
-// 17) 暂停请求被取消（没挂住就继续）时基准不该被重复累加
-{
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  controller.recordBaseline(SESSION, 10000)
-  controller.requestResume(SESSION)
-  await new Promise((resolve) => setTimeout(resolve, 50))
-  controller.requestPause(SESSION)
-  const paused = controller.snapshot().paused[0].baseMs
-  controller.requestResume(SESSION)
-  const clock = controller.snapshot().clocks[0]
-  assert.equal(clock.baseMs, paused, '取消暂停不该改变基准')
-  assert.ok(Math.abs(clock.resumedAt - Date.now()) < 1000)
-}
-
-console.log('✓ dsh-breather host: state machine / gate / cancel / no-timeout / baseline-clamp / prune / ghost-hide passed')
-
-// 18) 基准上限：超限的脏数据一律拒绝（不夹紧——夹紧会让计时数字往回跳）
-{
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  assert.equal(controller.recordBaseline(SESSION, Number.POSITIVE_INFINITY).code, 'bad-elapsed')
-  assert.equal(controller.recordBaseline(SESSION, 30 * 24 * 3600 * 1000 + 1).code, 'bad-elapsed', '超过 30 天拒掉')
-  assert.equal(controller.recordBaseline(SESSION, 86_400_000).ok, true, '一天以内的时长是合法的')
-  assert.equal(controller.snapshot().paused[0].baseMs, 86_400_000)
-}
-
-// 19) 回收：只清既没暂停也没基准的垃圾条目；暂停中的状态一动不动
-{
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  controller.onStatus(agent, 'idle') // 回合结束 → 暂停解除
-  assert.equal(controller.sessions.size, 0, '回合结束后不该留下空条目')
-  assert.deepEqual(controller.snapshot().paused, [])
-
-  controller.requestPause(SESSION)
-  controller.prune()
-  assert.equal(controller.sessions.size, 1, '暂停中的状态绝不能被回收')
-}
-
-// 20) 继续之后还留着基准的条目也不能被回收（换轮计时还要用它）
-{
-  const agent = makeAgent()
-  const controller = makeController(agent)
-  controller.requestPause(SESSION)
-  controller.recordBaseline(SESSION, 5000)
-  controller.requestResume(SESSION)
-  controller.prune()
-  assert.equal(controller.sessions.size, 1, '带基准的条目要留着')
-  assert.equal(controller.snapshot().clocks.length, 1)
-}
-
-// 21) agent 没了：暂停状态从界面上藏起来，但闸门状态本身保留（绝不自动解除）
-{
-  let agent = makeAgent()
-  const controller = createPauseController({
-    listAgents: () => (agent === undefined ? [] : [agent]),
-    getAgent: () => agent,
-    warn: () => {},
-  })
-  controller.requestPause(SESSION)
-  agent = undefined
-  assert.equal(controller.snapshot().paused.length, 1, '第一次取不到 agent 还不该藏（注册表会抖动）')
-  assert.equal(controller.snapshot().paused.length, 1, '第二次也还留着')
-  assert.equal(controller.snapshot().paused.length, 0, '连续三次取不到才从界面上藏起来')
-  assert.equal(controller.sessions.size, 1, '藏起来不等于解除')
-  assert.equal(controller.sessions.get(SESSION).requested, true, '闸门状态必须原封不动')
-}
-
-// 22) agent 回来了：藏起来的那条暂停重新出现在界面上
-{
-  let agent = makeAgent()
-  const controller = createPauseController({
-    listAgents: () => (agent === undefined ? [] : [agent]),
-    getAgent: () => agent,
-    warn: () => {},
-  })
-  controller.requestPause(SESSION)
-  agent = undefined
-  controller.snapshot()
-  controller.snapshot()
-  assert.equal(controller.snapshot().paused.length, 0)
-  agent = makeAgent()
-  assert.equal(controller.snapshot().paused.length, 1, 'agent 回来后要重新上报')
-}
+// 常驻助手是子进程，会让 node 的事件循环一直活着；测试跑完直接退出
+process.exit(0);

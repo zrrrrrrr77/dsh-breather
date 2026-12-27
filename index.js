@@ -1,484 +1,605 @@
 /**
- * dsh-breather
+ * dsh-print-screen —— 宿主半边
  *
- * 给「对话」加一个介于「正在运行」和「终止」之间的状态：暂停 / 继续。
+ * 给输入框的「截图」按钮弹一次微信式截图：
+ *   POST /api/dsh-print-screen/capture   { hide?: boolean, delayMs?: number }
+ *     → 裁剪后的 image/png；用户取消 → 204
+ *   GET  /api/dsh-print-screen/health    → 自检（含常驻助手状态）
  *
- * 做法：
- *  - 宿主动词挂在 Agent 循环的 `agent/pre-step` 上。这个钩子在每次「发起模型请求
- *    之前」被调用，可以返回 `{ kind: 'reject' }` 或放行；监听器返回 Promise 时
- *    循环会等它——所以在这里 await 一个闸门 = 把这一轮真正挂住。
- *  - 闸门只持有「下一次模型请求」。点暂停时如果模型正在流式输出、或工具正在跑，
- *    当前这一步会先跑完，然后在下一步开始前停住（不会丢 token，也不会重发请求）。
- *  - 继续 = 放行闸门，循环从停住的地方接着跑，零成本。
- *  - 会话被终止（Stop / Esc Esc / 归档）时 `payload.signal` 会 abort，闸门随之
- *    松开并拒绝这一步，回合干净结束，不会卡死。
- *  - 暂停期间用户自己又发了消息会自动恢复（避免看起来像卡住）；子代理结算、定时
- *    提醒之类的后台唤醒不会解除暂停。
- *  - 没有超时兜底：暂停之后不点继续就一直停着，只有下面几种情况会松开闸门——
- *    点「继续」、自己发了新消息、这一轮被终止（Stop / Esc Esc / 归档）、插件卸载。
- *    「回收状态」不是第五种：回收只清既没暂停也没计时基准的垃圾条目，暂停中的
- *    状态永远不会被主动删掉（误删 = 用户在暂停中，会话自己开跑）。
- *  - 浏览器侧通过一条固定的 HTTP 路由 `GET|POST /api/session-pause` 读写状态；
- *    只有 owner peer（本机浏览器）能访问。
+ * 只有一套截图实现：常驻助手 helper.ps1 —— 只启动一次、常驻读 stdin，
+ * 加载 WinForms / P-Invoke / 窗体 / GDI 缓冲都只做一次。之后每次截图只花
+ * 「隐藏 DSH + 抓屏 + 显示冻结窗口」，失败就重启助手重试一次。
  *
- * 状态：
- *  - requested：用户点了暂停，还没停住（模型正在输出 / 工具正在跑）
- *  - engaged：闸门真的挂住了，等待继续
- *
- * 配置（cordis.patch.yml 里 config）：
- *  - enabled：总开关，默认 true
- *  - engagedTimeoutMs：可选的挂住超时，默认 0 = 永不自动放行
- *
- * 没有 path 配置项：浏览器半把路由写死了，留一个客户端不知道的开关只会造成
- * 「按钮永远读不到状态」这种最难查的故障。要改路由就得两个半一起改。
+ * DPI 处理、逐屏拼接都在 helper.ps1 里。
  */
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join, isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHash, randomUUID } from "node:crypto";
+import { createInterface } from "node:readline";
 
-export const name = 'dsh-breather'
+export const name = "dsh-print-screen";
+export const inject = ["webServer"];
 
-/** 需要 Agent 注册表（按会话 id 取 Agent）和 Connection（精确 HTTP 路由）。 */
-export const inject = ['agents', 'connection']
-
-const DEFAULT_PATH = '/api/session-pause'
-/** 默认不设超时：暂停之后用户不点继续就一直停着。 */
-const DEFAULT_ENGAGED_TIMEOUT_MS = 0
-/** 浏览器上报的基准上限：超过 30 天一律当脏数据拒掉（不夹紧——夹紧会让计时数字往回跳）。 */
-const MAX_BASELINE_MS = 30 * 24 * 60 * 60 * 1000
-/** 连续多少次快照都取不到 agent，才把这条暂停从前端视野里藏起来（闸门状态本身保留）。 */
-const GHOST_TICKS = 3
+const API_BASE = "/api/dsh-print-screen";
+const HELPER_SCRIPT = fileURLToPath(new URL("./helper.ps1", import.meta.url));
+const HELPER_READY_TIMEOUT_MS = 10_000;
+const HELPER_REQUEST_TIMEOUT_MS = 300_000;
 
 /**
- * 取会话 id。
- *
- * 老版本 Agent 上一定有 `session.header.id`；0.3 的接口只保证 `id`（两者是同一个
- * SessionId）。两条都读，换版本时最坏也只是走到同一条 id 上，不会因为少了 `session`
- * 就让插件静默空转。
- * @param {object | undefined} agent - Agent
- * @returns {string | undefined} 会话 id
+ * 全局热键的推送通道：客户端用 EventSource 挂在 GET /events 上，
+ * 助手按下 OS 级热键后（DSH 可能没有焦点，keydown 收不到）由宿主转发。
  */
-function sessionIdOf(agent) {
-  const fromSession = agent?.session?.header?.id
-  if (typeof fromSession === 'string') return fromSession
-  const id = agent?.id
-  return typeof id === 'string' ? id : undefined
+const hotkeySubscribers = new Set();
+
+function broadcastHotkey() {
+	for (const res of [...hotkeySubscribers]) {
+		try {
+			res.write("event: hotkey\ndata: {}\n\n");
+		} catch {
+			hotkeySubscribers.delete(res);
+		}
+	}
+}
+
+function sendJson(res, status, payload) {
+	if (res.writableEnded || res.destroyed) return;
+	const body = Buffer.from(JSON.stringify(payload), "utf8");
+	res.writeHead(status, {
+		"Content-Type": "application/json; charset=utf-8",
+		"Content-Length": String(body.length),
+		"Cache-Control": "no-store",
+	});
+	res.end(body);
+}
+
+async function readJsonBody(req, limit = 8 * 1024) {
+	if (!String(req.headers["content-type"] ?? "").includes("application/json")) return {};
+	let text = "";
+	for await (const chunk of req) {
+		text += chunk;
+		if (text.length > limit) throw new Error("请求体过大");
+	}
+	text = text.trim();
+	if (text === "") return {};
+	const parsed = JSON.parse(text);
+	return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+}
+
+/** 只放行同源请求：带 Origin 时必须和 Host 对得上。 */
+function isSameOrigin(req) {
+	const origin = req.headers.origin;
+	if (typeof origin !== "string" || origin === "") return true;
+	try {
+		return new URL(origin).host === req.headers.host;
+	} catch {
+		return false;
+	}
+}
+
+/** 从 PNG 的 IHDR 里读宽高；不是 PNG 就返回 undefined。 */
+function pngSize(buffer) {
+	if (buffer.length < 24) return undefined;
+	const signature = buffer.subarray(0, 8);
+	if (signature.toString("hex") !== "89504e470d0a1a0a") return undefined;
+	return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
 }
 
 /**
- * 暂停控制器：纯状态机 + 闸门，不直接依赖 Cordis，便于单测。
- * @param {object} deps - 依赖
- * @param {() => object[]} deps.listAgents - 列出存活 Agent
- * @param {(sessionId: string) => object | undefined} deps.getAgent - 按会话 id 取 Agent
- * @param {(message: string) => void} [deps.warn] - 警告日志
- * @param {number} [deps.engagedTimeoutMs] - 可选的挂住超时；0 或负数表示永不自动放行（默认）
- * @returns {object} 控制器
+ * 把截图另存一份到会话目录（客户端传当前会话的 cwd + 时间戳文件名）。
+ * 目录不存在、不是目录、文件名不合法、写入失败都静默跳过——截图本身照常返回。
+ * @returns {Promise<string | undefined>} 实际写出的绝对路径
  */
-export function createPauseController(deps) {
-  const listAgents = deps.listAgents
-  const getAgent = deps.getAgent
-  const warn = typeof deps.warn === 'function' ? deps.warn : () => {}
-  const engagedTimeoutMs = Number.isFinite(deps.engagedTimeoutMs) && deps.engagedTimeoutMs > 0
-    ? deps.engagedTimeoutMs
-    : DEFAULT_ENGAGED_TIMEOUT_MS
+/** 允许的会话目录副本文件名：必须以字母数字/下划线开头，不允许出现 `..`。 */
+const SAFE_PNG_NAME = /^[\w-][\w.\- ]{0,118}\.png$/iu;
 
-  /** @type {Map<string, {sessionId: string, requested: boolean, engaged: boolean, since: number, turn: number | null, step: number | null, baseMs: number | null, waiters: Set<() => void>, timer: any, missingAgent: number}>} */
-  const sessions = new Map()
+async function saveToSession(buffer, dir, fileName) {
+	if (typeof dir !== "string" || dir === "" || !isAbsolute(dir)) return undefined;
+	if (typeof fileName !== "string" || !SAFE_PNG_NAME.test(fileName) || fileName.includes("..")) return undefined;
+	try {
+		const info = await stat(dir);
+		if (!info.isDirectory()) return undefined;
+	} catch {
+		return undefined;
+	}
 
-  function ensureState(sessionId) {
-    let state = sessions.get(sessionId)
-    if (state === undefined) {
-      state = {
-        sessionId,
-        requested: false,
-        engaged: false,
-        since: 0,
-        turn: null,
-        step: null,
-        // 暂停那一刻这一轮已经跑了多久（浏览器半上报）。存在这里，页面刷新 / 切走再回来
-        // 时仍然按这个基准冻结，不会重新按墙钟算（那样会把暂停时间算进去）。
-        baseMs: null,
-        waiters: new Set(),
-        timer: undefined,
-        /** 连续几次快照没取到 agent；到 GHOST_TICKS 才从界面上藏起来。 */
-        missingAgent: 0,
-      }
-      sessions.set(sessionId, state)
-    }
-    return state
-  }
-
-  /**
-   * agent 还在不在。拿不准（抛错）时按「还在」算：宁可留一条看不见的状态，
-   * 也绝不因为一次读取失败就把暂停放掉。
-   * @param {string} sessionId - 会话 id
-   * @returns {boolean} 是否还能取到 agent
-   */
-  function agentAlive(sessionId) {
-    try {
-      return getAgent(sessionId) !== undefined
-    } catch {
-      return true
-    }
-  }
-
-  /**
-   * 垃圾回收：只清理「既没在暂停、也没有计时基准」的条目。
-   * 暂停中的状态绝不主动回收——闸门只由用户、回合终止或插件卸载松开。
-   */
-  function prune() {
-    for (const [sessionId, state] of sessions) {
-      if (state.requested || state.engaged) continue
-      if (typeof state.baseMs === 'number' && typeof state.resumedAt === 'number') continue
-      sessions.delete(sessionId)
-    }
-  }
-
-  /**
-   * 松开闸门：清状态、解掉所有等待者、停掉兜底定时器。
-   * @param {object} state - 会话状态
-   * @param {boolean} [keepClock] - 保留暂停基准（继续之后还要用它扣掉暂停时间）
-   * @returns {boolean} 之前是否处于暂停
-   */
-  function release(state, keepClock = false) {
-    const wasActive = state.requested || state.engaged
-    state.requested = false
-    state.engaged = false
-    state.since = 0
-    state.turn = null
-    state.step = null
-    state.missingAgent = 0
-    if (!keepClock) {
-      state.baseMs = null
-      state.resumedAt = null
-    }
-    if (state.timer !== undefined) {
-      clearTimeout(state.timer)
-      state.timer = undefined
-    }
-    if (state.waiters.size > 0) {
-      const waiters = [...state.waiters]
-      state.waiters.clear()
-      for (const resolve of waiters) resolve()
-    }
-    return wasActive
-  }
-
-  /**
-   * 在闸门前挂住，直到被放行或回合被取消。
-   * @param {object} state - 会话状态
-   * @param {AbortSignal | undefined} signal - 本回合的中止信号
-   * @returns {Promise<void>}
-   */
-  function hold(state, signal) {
-    return new Promise((resolve) => {
-      let settled = false
-      const done = () => {
-        if (settled) return
-        settled = true
-        state.waiters.delete(done)
-        signal?.removeEventListener?.('abort', done)
-        resolve()
-      }
-      state.waiters.add(done)
-      signal?.addEventListener?.('abort', done, { once: true })
-      if (signal?.aborted === true) done()
-    })
-  }
-
-  /**
-   * 可选的挂住超时兜底。默认关闭（engagedTimeoutMs = 0）：暂停之后用户不点继续就一直停着，
-   * 只有「继续」、发新消息、这一轮被终止或插件卸载才会松开闸门。
-   */
-  function armTimeout(state) {
-    if (engagedTimeoutMs <= 0) return
-    if (state.timer !== undefined) clearTimeout(state.timer)
-    state.timer = setTimeout(() => {
-      state.timer = undefined
-      if (!state.engaged) return
-      warn(`会话 ${state.sessionId} 暂停超过 ${Math.round(engagedTimeoutMs / 60_000)} 分钟无人继续，已自动恢复`)
-      // 和「继续」一样保留基准并记下恢复时刻：这一轮还在跑，计时不该因此跳一下。
-      release(state, true)
-      if (typeof state.baseMs === 'number') state.resumedAt = Date.now()
-    }, engagedTimeoutMs)
-    if (typeof state.timer?.unref === 'function') state.timer.unref()
-  }
-
-  /**
-   * 请求暂停。只有正在运行的会话可以暂停。
-   * @param {string} sessionId - 会话 id
-   * @returns {{ok: boolean, code?: string, message?: string}}
-   */
-  function requestPause(sessionId) {
-    const agent = getAgent(sessionId)
-    if (agent === undefined) {
-      return { ok: false, code: 'session/unknown', message: '这个会话当前没有活着的 Agent' }
-    }
-    if (agent.status !== 'running') {
-      return { ok: false, code: 'session/idle', message: '这个会话当前没有在运行' }
-    }
-    const state = ensureState(sessionId)
-    state.missingAgent = 0
-    if (state.since === 0) state.since = Date.now()
-    // 先按「上一次继续到现在」把基准走一遍，再进入暂停。这样宿主持有的 baseMs 永远是
-    // 此刻的准确值：浏览器半哪怕丢了本地状态（刷新、切走再回来），拿到的也不会是旧数字。
-    if (typeof state.baseMs === 'number' && typeof state.resumedAt === 'number') {
-      state.baseMs += Math.max(0, Date.now() - state.resumedAt)
-    }
-    state.requested = true
-    state.resumedAt = null
-    return { ok: true }
-  }
-
-  /**
-   * 继续：放行闸门，并把基准保留下来（继续之后计时仍要扣掉暂停时间）。
-   * @param {string} sessionId - 会话 id
-   * @returns {{ok: boolean}}
-   */
-  function requestResume(sessionId) {
-    const state = sessions.get(sessionId)
-    if (state !== undefined) resumeKeepingClock(state)
-    return { ok: true }
-  }
-
-  /**
-   * `agent/pre-step` 监听体：暂停中则挂住。
-   * @param {{agent?: object, signal?: AbortSignal, turn?: number, step?: number}} payload - 钩子载荷
-   * @param {() => any} next - 放行到下一个监听器 / 循环本身
-   * @returns {Promise<any>}
-   */
-  async function preStep(payload, next) {
-    const sessionId = sessionIdOf(payload?.agent)
-    const state = typeof sessionId === 'string' ? sessions.get(sessionId) : undefined
-    if (state === undefined || !state.requested) return next()
-
-    const signal = payload?.signal
-    if (signal?.aborted === true) {
-      release(state)
-      return { kind: 'reject' }
-    }
-
-    state.engaged = true
-    state.turn = typeof payload.turn === 'number' ? payload.turn : null
-    state.step = typeof payload.step === 'number' ? payload.step : null
-    armTimeout(state)
-    try {
-      await hold(state, signal)
-    } finally {
-      state.engaged = false
-      state.turn = null
-      state.step = null
-      if (state.timer !== undefined) {
-        clearTimeout(state.timer)
-        state.timer = undefined
-      }
-    }
-
-    // 挂住期间回合被取消：干净拒绝这一步（循环随后按取消路径收尾）。
-    if (signal?.aborted === true) {
-      release(state)
-      return { kind: 'reject' }
-    }
-    return next()
-  }
-
-  /** 回合结束 / 用户又发了消息时自动恢复，避免暂停状态残留到下一轮。 */
-  function onStatus(agent, status) {
-    if (status === 'running') return
-    const sessionId = sessionIdOf(agent)
-    if (typeof sessionId !== 'string') return
-    const state = sessions.get(sessionId)
-    if (state === undefined) return
-    // 回合真的结束了：基准也一起清掉，下一轮重新开始计。
-    release(state)
-    // 没有基准要留给下一轮 → 这条状态可以立刻回收（否则 Map 会随会话数一直长）。
-    if (typeof state.baseMs !== 'number') sessions.delete(sessionId)
-  }
-
-  /**
-   * 恢复并保留基准（继续 / 用户发言都走这里）：之后计时仍要扣掉暂停时间。
-   * @param {object} state - 会话状态
-   */
-  function resumeKeepingClock(state) {
-    const hasBase = typeof state.baseMs === 'number'
-    release(state, hasBase)
-    if (hasBase) state.resumedAt = Date.now()
-  }
-
-  /**
-   * 只有「用户自己发来的消息」才自动恢复暂停（source.kind === 'user'）。
-   * 子代理结算、定时提醒、后台任务之类的唤醒不会偷偷解除暂停。
-   * @param {object | undefined} agent - 目标 Agent
-   * @param {object | undefined} message - 插入的 inbox 消息
-   */
-  function onInboxInserted(agent, message) {
-    const sessionId = sessionIdOf(agent)
-    if (typeof sessionId !== 'string') return
-    const source = message?.source
-    if (source?.kind !== 'user') return
-    const state = sessions.get(sessionId)
-    if (state !== undefined && state.requested) resumeKeepingClock(state)
-  }
-
-  /**
-   * 记录暂停基准：这一轮在暂停那一刻已经跑了多久（浏览器半上报）。
-   * 存下来之后，页面刷新或切走会话再回来仍按这个数字冻结，不会重新按墙钟算。
-   * 超限的脏数据一律拒绝（不夹紧）：夹紧会让计时数字往回跳，宁可让浏览器保留本地基准。
-   * @param {string} sessionId - 会话 id
-   * @param {number} elapsedMs - 浏览器上报的毫秒数
-   * @returns {{ok: boolean, code?: string}}
-   */
-  function recordBaseline(sessionId, elapsedMs) {
-    const state = sessions.get(sessionId)
-    if (state === undefined || (!state.requested && !state.engaged)) {
-      return { ok: false, code: 'session/not-paused' }
-    }
-    if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs > MAX_BASELINE_MS) {
-      return { ok: false, code: 'bad-elapsed' }
-    }
-    state.baseMs = Math.floor(elapsedMs)
-    return { ok: true }
-  }
-
-  /** 快照：正在运行的会话 id + 已暂停的会话。 */
-  function snapshot() {
-    // 每次读取都是一次顺手回收：轮询 900ms 一次，垃圾条目不会堆积。
-    prune()
-    const running = []
-    let agents = []
-    try {
-      agents = listAgents() ?? []
-    } catch {
-      agents = []
-    }
-    for (const agent of agents) {
-      if (agent?.status !== 'running') continue
-      const sessionId = sessionIdOf(agent)
-      if (typeof sessionId === 'string') running.push(sessionId)
-    }
-    const paused = []
-    const clocks = []
-    for (const state of sessions.values()) {
-      if (state.requested || state.engaged) {
-        // agent 已经没了（会话被删 / 归档）的暂停条目：从界面上藏起来，但**不解除**——
-        // 解除只可能发生在用户操作或回合终止。连续几次确认才藏，避免注册表抖动时图标闪。
-        if (!agentAlive(state.sessionId)) {
-          state.missingAgent = (state.missingAgent ?? 0) + 1
-          if (state.missingAgent >= GHOST_TICKS) continue
-        } else {
-          state.missingAgent = 0
-        }
-        paused.push({
-          sessionId: state.sessionId,
-          engaged: state.engaged,
-          since: state.since === 0 ? null : state.since,
-          turn: state.turn,
-          step: state.step,
-          baseMs: typeof state.baseMs === 'number' ? state.baseMs : null,
-        })
-      } else if (typeof state.baseMs === 'number' && typeof state.resumedAt === 'number') {
-        // 已经继续、但这一轮还没结束：告诉浏览器从哪个基准、什么时候开始接着算，
-        // 这样刷新页面或切走再回来，暂停时间仍然不会被算进去。
-        clocks.push({ sessionId: state.sessionId, baseMs: state.baseMs, resumedAt: state.resumedAt })
-      }
-    }
-    return { running, paused, clocks }
-  }
-
-  /** 释放全部（插件卸载时）。 */
-  function disposeAll() {
-    for (const state of sessions.values()) release(state)
-    sessions.clear()
-  }
-
-  return { requestPause, requestResume, recordBaseline, preStep, onStatus, onInboxInserted, snapshot, prune, disposeAll, sessions }
+	const base = fileName.replace(/\.png$/iu, "");
+	let target = join(dir, `${base}.png`);
+	for (let attempt = 1; attempt < 50; attempt += 1) {
+		try {
+			await writeFile(target, buffer, { flag: "wx" });
+			return target;
+		} catch (error) {
+			if (error?.code !== "EEXIST") return undefined;
+			target = join(dir, `${base}-${attempt}.png`);
+		}
+	}
+	return undefined;
 }
 
 /**
- * @param {object} ctx - cordis 上下文
- * @param {object} [config] - 插件配置
- * @param {boolean} [config.enabled] - 总开关，默认 true
- * @param {number} [config.engagedTimeoutMs] - 可选的挂住超时，默认 0 = 永不自动放行
+ * 会话当前目录：和 dsh-session-folder 同一口径，读宿主 workingDirectory 的投影。
+ * 会话 header.cwd 是不可变的工作区根，只有投影反映“当前真正在用的目录”。
+ * 取不到返回 undefined，由前端传来的 saveDir 兜底。
  */
-export function apply(ctx, config = {}) {
-  if (config.enabled === false) return
+function workingDirectoryService(ctx) {
+	try {
+		const direct = ctx.get?.("workingDirectory");
+		if (direct !== undefined && direct !== null) return direct;
+	} catch {
+		/* 服务没注册就退回属性访问 */
+	}
+	return ctx.workingDirectory;
+}
 
-  const controller = createPauseController({
-    listAgents: () => ctx.agents.list(),
-    getAgent: (sessionId) => ctx.agents.get(sessionId),
-    warn: (message) => ctx.logger?.warn?.(`[breather] ${message}`),
-    engagedTimeoutMs: config.engagedTimeoutMs,
-  })
+function resolveSessionDir(ctx, sessionId) {
+	if (typeof sessionId !== "string" || sessionId === "") return undefined;
+	try {
+		const sessions = ctx.get?.("sessions");
+		const session = sessions?.get?.(sessionId);
+		if (session === undefined || session === null) return undefined;
+		const dir = workingDirectoryService(ctx)?.get?.(session);
+		return typeof dir === "string" && dir !== "" ? dir : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
-  /** 路由注册失败这类问题必须喊出来：静默吞掉等于「装好了但没反应」。 */
-  function reportError(message, error) {
-    const text = `[breather] ${message}${error === undefined ? '' : `: ${error?.message ?? String(error)}`}`
-    const logger = ctx.logger
-    const write = typeof logger?.error === 'function'
-      ? logger.error.bind(logger)
-      : typeof logger?.warn === 'function' ? logger.warn.bind(logger) : console.error.bind(console)
-    try {
-      write(text)
-    } catch {
-      // 记日志本身失败不该影响插件加载
-    }
-  }
+/** 内容哈希：附件库按它命名，索引里记它就能反查文件。 */
+function sha256Hex(buffer) {
+	return createHash("sha256").update(buffer).digest("hex");
+}
 
-  /** JSON 响应，永远不缓存。 */
-  function json(status, value) {
-    return new Response(JSON.stringify(value), {
-      status,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'private, no-store',
-        'X-Content-Type-Options': 'nosniff',
-      },
-    })
-  }
+/** 会话标题（取不到就算了，索引里这一项为 null）。 */
+function resolveSessionTitle(ctx, sessionId) {
+	try {
+		const session = ctx.get?.("sessions")?.get?.(sessionId);
+		if (session === undefined || session === null) return undefined;
+		const title = ctx.get?.("sessionTitle")?.get?.(session);
+		return typeof title?.title === "string" ? title.title : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
-  async function handle(request) {
-    if (request.method === 'GET') return json(200, controller.snapshot())
-    if (request.method !== 'POST') return json(405, { ok: false, code: 'method-not-allowed' })
+/**
+ * 把一条截图记录追加到 <会话目录>\screenshots.json。
+ * 图片本体只存在于附件库（内容寻址、无扩展名），这个文件只记“谁拍的、什么时候、哈希是什么”，
+ * 用来回答“这张图是哪个对话的”。任何失败都静默忽略，不影响截图本身。
+ */
+/**
+ * 账本写入串行化：读-改-写不是原子的，两次截图几乎同时落盘时后写的会覆盖先写的，
+ * 丢一条记录。这里用一个进程内的 promise 队列把写入排成单行。
+ */
+let ledgerQueue = Promise.resolve();
 
-    let body
-    try {
-      body = await request.json()
-    } catch {
-      return json(400, { ok: false, code: 'bad-json' })
-    }
-    const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
-    if (sessionId === '') return json(400, { ok: false, code: 'missing-session' })
+function appendShotIndex(dir, entry) {
+	if (typeof dir !== "string" || dir === "") return Promise.resolve();
+	const next = ledgerQueue.then(
+		() => writeLedgerEntry(dir, entry),
+		() => writeLedgerEntry(dir, entry),
+	);
+	ledgerQueue = next.then(
+		() => undefined,
+		() => undefined,
+	);
+	return next;
+}
 
-    if (body?.action === 'pause') {
-      const result = controller.requestPause(sessionId)
-      return json(200, { ...result, state: controller.snapshot() })
-    }
-    if (body?.action === 'resume') {
-      const result = controller.requestResume(sessionId)
-      return json(200, { ...result, state: controller.snapshot() })
-    }
-    if (body?.action === 'baseline') {
-      const result = controller.recordBaseline(sessionId, body?.elapsedMs)
-      return json(200, { ...result, state: controller.snapshot() })
-    }
-    return json(400, { ok: false, code: 'unknown-action' })
-  }
+async function writeLedgerEntry(dir, entry) {
+	try {
+		const file = join(dir, "screenshots.json");
+		let list = [];
+		try {
+			const parsed = JSON.parse(await readFile(file, "utf8"));
+			if (Array.isArray(parsed)) list = parsed;
+		} catch {
+			/* 首次或文件损坏：重建 */
+		}
+		list.push(entry);
+		await writeFile(file, `${JSON.stringify(list, null, 2)}\n`, "utf8");
+	} catch {
+		/* 记账失败不影响截图 */
+	}
+}
 
-  ctx.on('agent/pre-step', (payload, next) => controller.preStep(payload, next))
-  ctx.on('agent/status', (payload) => controller.onStatus(payload?.agent, payload?.status))
-  ctx.on('agent/inbox/inserted', (payload) => controller.onInboxInserted(payload?.agent, payload?.message))
+// ------------------------------------------------------------ 常驻助手
 
-  ctx.effect(() => () => controller.disposeAll(), 'breather: gate release')
+/** @type {{ child: import("node:child_process").ChildProcess, pending: Map<string, {resolve: Function, reject: Function}>, ready: Promise<boolean>, dead: boolean } | null} */
+let helper = null;
+let helperSeq = 0;
 
-  ctx.effect(() => {
-    try {
-      return ctx.connection.fetch.register({
-        path: DEFAULT_PATH,
-        methods: ['GET', 'POST'],
-        requestBody: 'buffered',
-        fetch: (request) => handle(request),
-      })
-    } catch (error) {
-      // 路由被别的插件占了：浏览器半会永远读不到状态。不能静默，否则看起来就像插件没装。
-      reportError(`路由 ${DEFAULT_PATH} 注册失败（可能已被其他插件占用），浏览器半将无法工作`, error)
-      return () => {}
-    }
-  }, `breather: ${DEFAULT_PATH}`)
+function startHelper() {
+	const child = spawn(
+		"powershell.exe",
+		["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", HELPER_SCRIPT],
+		{ stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
+	);
+	const pending = new Map();
+	let readyResolve;
+	const ready = new Promise((resolve) => {
+		readyResolve = resolve;
+	});
+	const state = {
+		child,
+		pending,
+		ready,
+		dead: false,
+		send(line) {
+			child.stdin.write(`${line}\n`);
+		},
+	};
+
+	const fail = (error) => {
+		if (state.dead) return;
+		state.dead = true;
+		readyResolve(false);
+		for (const [, entry] of pending) entry.reject(error);
+		pending.clear();
+		if (helper === state) helper = null;
+	};
+
+	const lines = createInterface({ input: child.stdout });
+	lines.on("line", (line) => {
+		const trimmed = line.trim();
+		if (trimmed === "ready") {
+			readyResolve(true);
+			return;
+		}
+		// 助手主动上报：用户按了全局热键（不是某次请求的应答）。
+		// 没有前端在听（DSH 窗口关了）就别往下走，否则会弹一个没人接收的冻结画面。
+		if (trimmed.startsWith("hotkey")) {
+			if (hotkeySubscribers.size > 0) broadcastHotkey();
+			return;
+		}
+		const split = trimmed.indexOf("|");
+		if (split <= 0) return;
+		const id = trimmed.slice(0, split);
+		const rest = trimmed.slice(split + 1).split("|");
+		const entry = pending.get(id);
+		if (entry === undefined) return;
+		pending.delete(id);
+		entry.resolve({
+			status: rest[0],
+			message: rest[1] === undefined ? undefined : Buffer.from(rest[1], "base64").toString("utf8"),
+		});
+	});
+
+	child.stdio[1]?.on("error", () => {});
+	child.on("error", fail);
+	child.on("exit", () => fail(new Error("截图助手进程退出")));
+	return state;
+}
+
+function ensureHelper() {
+	if (helper !== null && helper.dead !== true) return helper;
+	helper = startHelper();
+	return helper;
+}
+
+function stopHelper() {
+	if (helper === null) return;
+	const current = helper;
+	helper = null;
+	try {
+		current.child.stdin.end("exit\n");
+	} catch {
+		/* 管道可能已断 */
+	}
+	const timer = setTimeout(() => {
+		try {
+			current.child.kill();
+		} catch {
+			/* 已退出 */
+		}
+	}, 1500);
+	timer.unref?.();
+}
+
+/** 通过常驻助手截一次图；返回 { status: 'ok' | 'cancel' | 'error', message? }。 */
+async function helperCapture({ hide, delayMs, outPath, selfTest = false }) {
+	const state = ensureHelper();
+	const ready = await Promise.race([
+		state.ready,
+		new Promise((resolve) => {
+			const timer = setTimeout(() => resolve(false), HELPER_READY_TIMEOUT_MS);
+			timer.unref?.();
+		}),
+	]);
+	if (ready !== true) throw new Error("截图助手启动超时");
+
+	const id = String(++helperSeq);
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			state.pending.delete(id);
+			// 卡死就杀掉助手，下一次请求会重新拉起
+			try {
+				state.child.kill();
+			} catch {
+				/* 已退出 */
+			}
+			if (helper === state) helper = null;
+			reject(new Error("截图超时"));
+		}, HELPER_REQUEST_TIMEOUT_MS);
+		timer.unref?.();
+		state.pending.set(id, {
+			resolve: (value) => {
+				clearTimeout(timer);
+				resolve(value);
+			},
+			reject: (error) => {
+				clearTimeout(timer);
+				reject(error);
+			},
+		});
+		try {
+			state.send(
+				`${id}|${hide ? 1 : 0}|${delayMs}|${Buffer.from(outPath, "utf8").toString("base64")}||${selfTest ? 1 : 0}`,
+			);
+		} catch (error) {
+			clearTimeout(timer);
+			state.pending.delete(id);
+			reject(error);
+		}
+	});
+}
+
+// ---------------------------------------------------------------- capture
+
+/** 弹一次微信式截图（冻结屏幕 → 拖框）。取消时返回 { cancelled: true }。 */
+async function capture({ hide = true, delayMs = 30, selfTest = false } = {}, logger) {
+	if (process.platform !== "win32") throw new Error("截图目前只支持 Windows");
+	const delay = Math.max(0, Math.min(2000, Number(delayMs) || 0));
+	const dir = await mkdtemp(join(tmpdir(), "dsh-print-screen-"));
+	const file = join(dir, `${randomUUID()}.png`);
+	try {
+		let lastError;
+		for (let attempt = 0; attempt < 2; attempt += 1) {
+			try {
+				const result = await helperCapture({ hide, delayMs: delay, outPath: file, selfTest });
+				if (result.status === "cancel") return { cancelled: true };
+				if (result.status !== "ok") throw new Error(result.message ?? `截图助手返回 ${result.status}`);
+				const buffer = await readFile(file);
+				const size = pngSize(buffer);
+				if (size === undefined) throw new Error("截图助手没有产出有效 PNG");
+				return { buffer, ...size };
+			} catch (error) {
+				lastError = error;
+				logger?.warn(`截图助手失败，重启后再试一次：${error?.message ?? error}`);
+				// 只有一套截图实现：失败就重启助手重试，不再维护第二份脚本
+				stopHelper();
+			}
+		}
+		throw lastError ?? new Error("截图失败");
+	} finally {
+		await rm(dir, { recursive: true, force: true }).catch(() => {});
+	}
+}
+
+export function apply(ctx) {
+	const logger = ctx.logger(name);
+
+	// 预热：启动后等 2.5 秒再拉助手，避开 DSH 自己的启动高峰；
+	// 每次 DSH 启动只会拉这一次（约 1.5s），之后常驻待命。
+	if (process.platform === "win32") {
+		const timer = setTimeout(() => {
+			try {
+				ensureHelper()
+					.ready.then((ok) => {
+						if (ok) logger.info("截图助手已就绪");
+						else logger.warn("截图助手启动失败，截图时会重启重试");
+					})
+					.catch(() => {});
+			} catch (error) {
+				logger.warn(`截图助手启动异常：${error?.message ?? error}`);
+			}
+		}, 2500);
+		timer.unref?.();
+	}
+
+	ctx.effect?.(() => () => stopHelper(), "dsh-print-screen helper");
+
+	ctx.effect?.(
+		() => () => {
+			for (const res of [...hotkeySubscribers]) {
+				try {
+					res.end();
+				} catch {
+					/* 连接已断 */
+				}
+			}
+			hotkeySubscribers.clear();
+		},
+		"dsh-print-screen hotkey",
+	);
+
+	// 全局热键推送：客户端用 EventSource 长连接挂在这里。
+	// DSH 窗口没有焦点时渲染层收不到 keydown，只能由常驻助手抢 OS 热键再推过来。
+	ctx.webServer.register({
+		kind: "exact",
+		path: `${API_BASE}/events`,
+		handler: (req, res) => {
+			if (!isSameOrigin(req)) {
+				sendJson(res, 403, { ok: false, code: "cross-origin", message: "已拒绝跨站请求" });
+				return;
+			}
+			if (req.method !== "GET") {
+				sendJson(res, 405, { ok: false, code: "method", message: "请用 GET" });
+				return;
+			}
+			res.writeHead(200, {
+				"Content-Type": "text/event-stream; charset=utf-8",
+				"Cache-Control": "no-store",
+				Connection: "keep-alive",
+				"X-Accel-Buffering": "no",
+			});
+			res.write("retry: 2000\n\n");
+			hotkeySubscribers.add(res);
+			// 心跳：空闲长连接容易被中间层掐掉
+			const keepAlive = setInterval(() => {
+				try {
+					res.write(": ping\n\n");
+				} catch {
+					hotkeySubscribers.delete(res);
+				}
+			}, 25_000);
+			keepAlive.unref?.();
+			const cleanup = () => {
+				clearInterval(keepAlive);
+				hotkeySubscribers.delete(res);
+			};
+			// 只在响应侧清理：req 的 "close" 在请求收完时就可能触发，
+			// 用它清理会把长连接刚建立就摘掉，热键推送全部丢失。
+			res.on("close", cleanup);
+			res.on("error", cleanup);
+		},
+	});
+
+	ctx.webServer.register({
+		kind: "exact",
+		path: `${API_BASE}/health`,
+		handler: (_req, res) => {
+			sendJson(res, 200, {
+				ok: true,
+				plugin: name,
+				platform: process.platform,
+				helper: HELPER_SCRIPT,
+				helperAlive: helper !== null && helper.dead !== true,
+				powershell: process.platform === "win32",
+			});
+		},
+	});
+
+	ctx.webServer.register({
+		kind: "exact",
+		path: `${API_BASE}/capture`,
+		handler: async (req, res) => {
+			if (!isSameOrigin(req)) {
+				sendJson(res, 403, { ok: false, code: "cross-origin", message: "已拒绝跨站请求" });
+				return;
+			}
+			if (req.method !== "POST") {
+				sendJson(res, 405, { ok: false, code: "method", message: "请用 POST" });
+				return;
+			}
+
+			let body = {};
+			try {
+				body = await readJsonBody(req);
+			} catch (error) {
+				sendJson(res, 400, { ok: false, code: "bad-request", message: error.message });
+				return;
+			}
+
+			try {
+				const shot = await capture(
+					{
+						hide: body.hide !== false,
+						delayMs: body.delayMs,
+						selfTest: body.selfTest === true,
+					},
+					logger,
+				);
+				if (res.writableEnded || res.destroyed) return;
+				if (shot.cancelled) {
+					res.writeHead(204, { "Cache-Control": "no-store" });
+					res.end();
+					return;
+				}
+				// 另存一份：只有客户端显式给了 saveDir 才会写（SAVE_TO_SESSION=true 时才给）
+				const savedPath = await saveToSession(shot.buffer, body.saveDir, body.fileName);
+				// 记账不在这里做：截图成功 ≠ 图片进了对话。客户端插入成功后才会回调 /record，
+				// 否则插入失败/用户放弃时会留下一条指向不存在对象的假记录。
+				const sha = sha256Hex(shot.buffer);
+				const headers = {
+					"Content-Type": "image/png",
+					"Content-Length": String(shot.buffer.length),
+					"Cache-Control": "no-store",
+					"X-Screenshot-Width": String(shot.width),
+					"X-Screenshot-Height": String(shot.height),
+					"X-Screenshot-Sha256": sha,
+				};
+				if (savedPath !== undefined) {
+					// 路径里可能有中文，HTTP 头只能是 latin-1，用百分号编码
+					headers["X-Screenshot-Saved"] = encodeURIComponent(savedPath);
+				}
+				res.writeHead(200, headers);
+				res.end(shot.buffer);
+				logger.info(
+					`captured ${shot.width}x${shot.height} (${shot.buffer.length} bytes)` +
+						(savedPath === undefined ? "" : `, saved to ${savedPath}`),
+				);
+			} catch (error) {
+				logger.warn(`capture failed: ${error?.message ?? error}`);
+				sendJson(res, 500, { ok: false, code: "capture-failed", message: error?.message ?? String(error) });
+			}
+		},
+	});
+
+	// 记账回调：客户端确认图片真的进了消息之后才写 screenshots.json。
+	// 这样账本里的每一条都对应一条能看见的附件，不会出现“记了但对象不存在”的假记录。
+	ctx.webServer.register({
+		kind: "exact",
+		path: `${API_BASE}/record`,
+		handler: async (req, res) => {
+			if (!isSameOrigin(req)) {
+				sendJson(res, 403, { ok: false, code: "cross-origin", message: "已拒绝跨站请求" });
+				return;
+			}
+			if (req.method !== "POST") {
+				sendJson(res, 405, { ok: false, code: "method", message: "请用 POST" });
+				return;
+			}
+			let body = {};
+			try {
+				body = await readJsonBody(req);
+			} catch (error) {
+				sendJson(res, 400, { ok: false, code: "bad-request", message: error.message });
+				return;
+			}
+
+			const sha =
+				typeof body.sha256 === "string" && /^[0-9a-f]{64}$/u.test(body.sha256) ? body.sha256 : undefined;
+			if (sha === undefined) {
+				sendJson(res, 400, { ok: false, code: "bad-request", message: "sha256 缺失或格式非法" });
+				return;
+			}
+			if (body.inserted !== true) {
+				// 没进消息就不记：账本只描述“这个对话里有哪些图”
+				sendJson(res, 200, { ok: true, recorded: false, reason: "not-inserted" });
+				return;
+			}
+
+			const sessionDir = resolveSessionDir(ctx, body.sessionId);
+			const objectPath = join(homedir(), ".dsh", "attachments", "v1", "objects", sha.slice(0, 2), sha);
+			const present = await stat(objectPath).then(
+				() => true,
+				() => false,
+			);
+			const entry = {
+				at: new Date().toISOString(),
+				file:
+					typeof body.fileName === "string" && SAFE_PNG_NAME.test(body.fileName) && !body.fileName.includes("..")
+						? body.fileName
+						: null,
+				sha256: sha,
+				bytes: Number.isFinite(body.bytes) ? body.bytes : null,
+				width: Number.isFinite(body.width) ? body.width : null,
+				height: Number.isFinite(body.height) ? body.height : null,
+				sessionId: typeof body.sessionId === "string" ? body.sessionId : null,
+				title: resolveSessionTitle(ctx, body.sessionId) ?? null,
+				// 附件库对象路径由哈希推算，但只有文件真的存在时才算事实
+				object: present ? objectPath : null,
+				objectPresent: present,
+				// attached = 走了官方附件通道（确定进了消息）；pasted = 合成的粘贴事件（大概率进了）
+				via: body.via === "attached" || body.via === "pasted" ? body.via : null,
+			};
+			await appendShotIndex(sessionDir, entry);
+			sendJson(res, 200, { ok: true, recorded: sessionDir !== undefined, objectPresent: present });
+		},
+	});
+
+	logger.info(`ready — routes POST ${API_BASE}/capture, POST ${API_BASE}/record, GET ${API_BASE}/health`);
 }
